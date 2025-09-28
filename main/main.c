@@ -8,7 +8,8 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-
+// #include "../lvgl__lvgl/src/font/lv_font_montserrat_24.c"
+#include "lvgl.h"
 
 static const char* TAG = "ili9488";
 
@@ -40,6 +41,21 @@ static spi_device_handle_t spi;
 #define ILI9488_CASET  0x2A
 #define ILI9488_PASET  0x2B
 #define ILI9488_RAMWR  0x2C
+// definicion de rotacion de la pantalla
+
+#define ILI9488_rotation_madctil 0x36
+// para 0 grados
+#define TFT_MAD_MX  0x40
+#define TFT_MAD_BGR 0x08
+#define TFT_MAD_MY  0x80
+#define TFT_MAD_MV  0x20
+#define TFT_MAD_ML  0x10
+
+// buffer para el LVGL
+
+#define DRAW_BUF_SIZE (TFT_WIDTH * TFT_HEIGHT / 10 * (LV_COLOR_DEPTH / 8))
+uint32_t draw_buf[DRAW_BUF_SIZE / 4];
+
 
 // Función para enviar comando
 void ili9488_send_cmd(const uint8_t cmd)
@@ -75,6 +91,18 @@ void ili9488_send_data(const uint8_t* data, int len)
 void ili9488_send_data_byte(uint8_t data)
 {
     ili9488_send_data(&data, 1);
+}
+
+
+
+
+
+
+void set_rotation(void){
+    ili9488_send_cmd(ILI9488_rotation_madctil);
+    // // 0 grados
+    // // poner DC en 1
+    ili9488_send_data_byte(TFT_MAD_MY | TFT_MAD_BGR);
 }
 
 // Inicialización del ILI9488
@@ -155,18 +183,20 @@ void ili9488_init_hardware(void)
     ili9488_send_data_byte(0x80);
 
     ili9488_send_cmd(0xB1); // Frame Rate Control
-    uint8_t frc[] = {0xA0, 0x11};
-    ili9488_send_data(frc, sizeof(frc));
+    ili9488_send_data_byte(0xA0);
 
     ili9488_send_cmd(0xB4); // Display Inversion Control
     ili9488_send_data_byte(0x02);
 
     ili9488_send_cmd(0xB6); // Display Function Control
-    uint8_t dfc[] = {0x02, 0x22, 0x3B};
+    uint8_t dfc[] = {0x02, 0x02, 0x3B};
     ili9488_send_data(dfc, sizeof(dfc));
 
-    ili9488_send_cmd(0xE9); // Set Image Function
-    ili9488_send_data_byte(0x00);
+    // ili9488_send_cmd(0xE9); // Set Image Function
+    // ili9488_send_data_byte(0x00);
+    
+    ili9488_send_cmd(0xB7); // Entry mode set
+    ili9488_send_data_byte(0x06);
 
     ili9488_send_cmd(0xF7); // Adjust Control 3
     uint8_t adj[] = {0xA9, 0x51, 0x2C, 0x82};
@@ -174,8 +204,13 @@ void ili9488_init_hardware(void)
 
     ili9488_send_cmd(0x11); // Sleep Out
     vTaskDelay(120 / portTICK_PERIOD_MS);
-
+    
     ili9488_send_cmd(0x29); // Display On
+    vTaskDelay(25 / portTICK_PERIOD_MS);
+    
+    // definir rotacion de la pantalla
+
+    set_rotation();
 
     ESP_LOGI(TAG, "ILI9488 inicializado correctamente");
 }
@@ -220,14 +255,24 @@ void draw_pixel(uint16_t x, uint16_t y, uint16_t color)
     
     // Convertir color RGB565 a RGB666
     uint8_t rgb666[3];
-    rgb565_to_rgb666(color, rgb666);
+    rgb565_to_rgb666((uint16_t)color, rgb666);
+    
+    // Enviar datos del color
+    ili9488_send_data(rgb666, 3);
+}
+
+void set_px(uint16_t color){
+    
+    // Convertir color RGB565 a RGB666
+    uint8_t rgb666[3];
+    rgb565_to_rgb666((uint16_t)color, rgb666);
     
     // Enviar datos del color
     ili9488_send_data(rgb666, 3);
 }
 
 // Función para llenar un rectángulo
-void fill_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color)
+void fill_rect(uint16_t x, uint16_t y, uint32_t w, uint32_t h, uint16_t color)
 {
     if (x >= TFT_WIDTH || y >= TFT_HEIGHT) return;
     
@@ -377,6 +422,80 @@ void test_display(void)
     ESP_LOGI(TAG, "Prueba completada");
 }
 
+
+
+void my_disp_flush(lv_display_t * disp, const lv_area_t * area, uint8_t * px_map){
+
+    uint32_t w = (area->x2 - area->x1 + 1);
+    uint32_t h = (area->y2 - area->y1 + 1);
+    uint32_t total_pixels = w * h; // 15360 pixeles
+
+    ili9488_set_addr_window(area->x1, area->y1, area->x2, area->y2);
+
+    
+    gpio_set_level(TFT_DC, 1); // Datos
+    for(int i = 0; i < total_pixels; i++){
+    uint16_t color = ((uint16_t*)px_map)[i];
+    uint8_t buf[3];
+
+    // Convertimos RGB565 -> RGB666
+    buf[0] = (color & 0xF800) >> 8;   // rojo 5 bits -> 8 bits (aprox)
+    buf[1] = (color & 0x07E0) >> 3;   // verde 6 bits -> 8 bits
+    buf[2] = (color & 0x001F) << 3;   // azul 5 bits -> 8 bits
+
+    spi_transaction_t t;
+    memset(&t, 0, sizeof(t));
+
+    t.length = 3 * 8;      // 3 bytes = 24 bits
+    t.tx_buffer = buf;
+
+    esp_err_t ret = spi_device_polling_transmit(spi, &t);
+    assert(ret == ESP_OK);
+}
+    gpio_set_level(TFT_DC, 0); // Datos
+
+    lv_display_flush_ready(disp);
+
+}
+
+uint32_t millis_espidf(void) {
+    // esp_timer_get_time() devuelve microsegundos, dividimos entre 1000
+    return (uint32_t)(lv_timer_get_idle() / 1000ULL);
+}
+
+void init_lvgl(){
+    lv_init();
+
+    lv_tick_set_cb(millis_espidf);
+
+    lv_display_t * disp = lv_display_create(TFT_WIDTH,TFT_HEIGHT);
+    lv_display_set_flush_cb(disp, my_disp_flush);
+    lv_display_set_buffers(disp, draw_buf, NULL, sizeof(draw_buf), LV_DISPLAY_RENDER_MODE_PARTIAL);
+    
+    lv_display_set_rotation(disp, LV_DISP_ROTATION_0);
+
+    /* Crear un objeto pantalla */
+    lv_obj_t *scr = lv_screen_active();
+
+    /* Cambiar color de fondo a negro */
+    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+
+    /* Crear un label */
+    lv_obj_t *label = lv_label_create(scr);
+        lv_obj_set_width(label, LV_SIZE_CONTENT);   /// 1
+    lv_obj_set_height(label, LV_SIZE_CONTENT);
+    lv_label_set_text(label, "Hola LVGL 9.1!");
+
+    /* Poner texto en blanco */
+    lv_obj_set_style_text_color(label, lv_color_white(), 0);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+
+    /* Centrar el label en la pantalla */
+    // lv_obj_center(label);
+    
+}
+
 // Función principal
 void app_main(void)
 {
@@ -384,16 +503,23 @@ void app_main(void)
     
     // Inicializar hardware del display
     ili9488_init_hardware();
+    // fill_screen(COLOR_BLACK);
+
     size_t free_dma = heap_caps_get_free_size(MALLOC_CAP_DMA);
     ESP_LOGI("DMA","Memoria libre para DMA: %d bytes\n", free_dma);
     
     // Ejecutar prueba
-    test_display();
+    // test_display();
+
+    init_lvgl();
+
+    printf("LVGL VERSION %d.%d.%d", lv_version_major(), lv_version_minor(), lv_version_patch());
     
     ESP_LOGI(TAG, "Sistema iniciado. La pantalla debería mostrar la interfaz de prueba.");
     
     // Tarea principal - aquí puedes agregar tu lógica de aplicación
     while (1) {
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        lv_timer_handler();
     }
 }
